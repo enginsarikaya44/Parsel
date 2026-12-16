@@ -11,13 +11,13 @@ pub const HELP: &[(&str, &str)] = &[
     ("describe", "Bu açıklamayı, ayar anahtarlarını ve mevcut düzeni döndürür. İlk önce bunu çalıştırın."),
     ("list", "Bölmeleri, sekmeleri ve öğeleri listeler."),
     ("desktop", "Masaüstündeki tüm öğeleri ve hangi bölmede olduklarını listeler."),
-    ("fence.create", "name=<ad> [x= y= w= h=] [items=[...]] – yeni bölme"),
+    ("fence.create", "name=<ad> [x= y= w= h=] [items=[...]] [folder=<klasör yolu>] – yeni bölme; folder verilirse klasör portalı"),
     ("fence.rename", "fence=<id|ad> name=<yeni ad>"),
     ("fence.delete", "fence=<id|ad> – içindekiler Masaüstü bölmesine döner"),
     ("fence.set", "fence=<id|ad> key=<anahtar> value=<değer> – bölme ayarı (bkz. fence_keys)"),
     ("fence.move", "fence=<id|ad> [x= y= w= h=]"),
     ("fence.merge", "fence=<id|ad> into=<id|ad> – iki bölmeyi sekmeli tek bölme yapar"),
-    ("tab.add", "fence=<id|ad> name=<ad>"),
+    ("tab.add", "fence=<id|ad> name=<ad> [folder=<klasör yolu>]"),
     ("tab.rename", "tab=<id|ad> name=<yeni ad>"),
     ("tab.delete", "tab=<id|ad>"),
     ("tab.detach", "tab=<id|ad> [x= y=] – sekmeyi ayrı bölme yapar"),
@@ -137,8 +137,8 @@ fn summary(cfg: &Config) -> Value {
                     "id": f.id, "x": f.x, "y": f.y, "w": f.w, "h": f.h, "rolled": f.rolled,
                     "settings": settings,
                     "tabs": f.tabs.iter().map(|t| json!({
-                        "id": t.id, "name": t.name, "desktop_fence": t.catch_all,
-                        "items": t.items.iter().map(|p| json!({
+                        "id": t.id, "name": t.name, "desktop_fence": t.catch_all, "folder": t.folder,
+                        "items": tab_items(t).iter().map(|p| json!({
                             "name": desktop::display_name(p), "path": p, "kind": desktop::kind_of(p)
                         })).collect::<Vec<_>>()
                     })).collect::<Vec<_>>()
@@ -146,6 +146,21 @@ fn summary(cfg: &Config) -> Value {
             })
             .collect(),
     )
+}
+
+fn tab_items(t: &Tab) -> Vec<String> {
+    match &t.folder {
+        Some(f) => core::portal_list(f, t.sort.as_deref()),
+        None => t.items.clone(),
+    }
+}
+
+fn check_folder(a: &Value) -> Result<Option<String>, String> {
+    match s(a, "folder") {
+        None => Ok(None),
+        Some(f) if Path::new(&f).is_dir() => Ok(Some(f)),
+        Some(f) => Err(format!("klasör bulunamadı: {f}")),
+    }
 }
 
 fn keys_doc<T: serde::Serialize>(obj: &T, choices: &[(&str, &[&str])], skip: &[&str]) -> Value {
@@ -173,7 +188,8 @@ fn exec(cfg: &mut Config, name: &str, a: &Value, present: &[String]) -> R {
         "describe" | "help" => Ok(json!({
             "app": "Parsel", "version": VERSION,
             "about": "Windows masaüstü düzenleyici. Masaüstü öğeleri 'bölme' (fence) adı verilen cam panellerde gösterilir. \
-Bir bölmede birden çok sekme olabilir. 'Masaüstü bölmesi' (desktop_fence) hiçbir kurala uymayan öğeleri toplar. \
+Bir bölmede birden çok sekme olabilir. 'folder' alanı dolu sekmeler klasör portalıdır: o klasörün içeriğini canlı gösterir, \
+öğeleri item.move ile değiştirilemez. 'Masaüstü bölmesi' (desktop_fence) hiçbir kurala uymayan öğeleri toplar. \
 Komutlar dosyaları taşımaz veya silmez, yalnızca nerede gösterildiklerini değiştirir. Değişiklikten önce snapshot.save çalıştırın.",
             "usage": "parsel-cli <komut> anahtar=değer ...  (değerler JSON olabilir)",
             "commands": HELP.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map<_, _>>(),
@@ -207,6 +223,7 @@ Komutlar dosyaları taşımaz veya silmez, yalnızca nerede gösterildiklerini d
             Ok(serde_json::to_value(&cfg.data.general).unwrap().get(&k).cloned().unwrap_or_default())
         }
         "fence.create" => {
+            let folder = check_folder(a)?;
             let id = cfg.new_fence(
                 &s(a, "name").unwrap_or_else(|| "Yeni bölme".into()),
                 i(a, "x").unwrap_or(80) as i32,
@@ -215,7 +232,9 @@ Komutlar dosyaları taşımaz veya silmez, yalnızca nerede gösterildiklerini d
                 i(a, "h").unwrap_or(220) as i32,
                 false,
             );
-            if cfg.catch_all_tab().is_none() {
+            if folder.is_some() {
+                cfg.fence_mut(&id).unwrap().tabs[0].folder = folder;
+            } else if cfg.catch_all_tab().is_none() {
                 cfg.fence_mut(&id).unwrap().tabs[0].catch_all = true;
             }
             let tid = cfg.fence(&id).unwrap().tabs[0].id.clone();
@@ -274,7 +293,7 @@ Komutlar dosyaları taşımaz veya silmez, yalnızca nerede gösterildiklerini d
         }
         "tab.add" => {
             let fid = fence_ref(cfg, s(a, "fence"))?;
-            let t = Tab { name: s(a, "name").unwrap_or_else(|| "Yeni sekme".into()), ..Default::default() };
+            let t = Tab { name: s(a, "name").unwrap_or_else(|| "Yeni sekme".into()), folder: check_folder(a)?, ..Default::default() };
             let tid = t.id.clone();
             cfg.fence_mut(&fid).unwrap().tabs.push(t);
             Ok(json!({"tab": tid}))
@@ -428,5 +447,12 @@ mod tests {
         let d = run1(&mut cfg, &["describe"]);
         assert!(d["result"]["general_keys"]["theme"].is_array());
         assert_eq!(run1(&mut cfg, &["nope"])["ok"], false);
+        let folder = format!("folder={}", desk.to_string_lossy());
+        let r = run1(&mut cfg, &["fence.create", "name=Portal", &folder]);
+        assert_eq!(r["ok"], true, "{r}");
+        let l = run1(&mut cfg, &["list"]);
+        let portal = l["result"].as_array().unwrap().iter().find(|f| f["tabs"][0]["name"] == "Portal").unwrap().clone();
+        assert_eq!(portal["tabs"][0]["items"].as_array().unwrap().len(), 4);
+        assert_eq!(run1(&mut cfg, &["fence.create", "name=X", "folder=/yok/böyle"])["ok"], false);
     }
 }

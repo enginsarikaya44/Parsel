@@ -16,6 +16,7 @@ use super::shell;
 pub const WM_APP_DESKTOP_DBL: u32 = WM_APP + 10;
 pub const WM_APP_FOREGROUND: u32 = WM_APP + 11;
 pub const WM_APP_DESKTOP_CHANGED: u32 = WM_APP + 12;
+pub const WM_APP_PORTAL_CHANGED: u32 = WM_APP + 13;
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -96,6 +97,11 @@ pub fn uninstall() {
 
 /// Masaüstü klasörlerini izleyen iş parçacığı; değişiklikte WM_APP_DESKTOP_CHANGED gönderir.
 pub fn watch_dirs(dirs: Vec<String>) {
+    watch_dirs_msg(dirs, WM_APP_DESKTOP_CHANGED);
+}
+
+/// Klasörleri izler; değişiklikte `msg` gönderir.
+pub fn watch_dirs_msg(dirs: Vec<String>, msg: u32) {
     std::thread::spawn(move || unsafe {
         let mut handles = vec![];
         for d in &dirs {
@@ -121,7 +127,7 @@ pub fn watch_dirs(dirs: Vec<String>) {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 continue;
             }
-            post(WM_APP_DESKTOP_CHANGED, 0, 0);
+            post(msg, 0, 0);
             if FindNextChangeNotification(handles[i]).is_err() {
                 return;
             }

@@ -21,7 +21,7 @@ use crate::core;
 use crate::desktop;
 use crate::i18n::{set_language, tr, trf};
 use crate::win::dnd::{DropInfo, EFFECT_LINK, EFFECT_MOVE, EFFECT_NONE};
-use crate::win::hooks::{self, WM_APP_DESKTOP_CHANGED, WM_APP_DESKTOP_DBL, WM_APP_FOREGROUND};
+use crate::win::hooks::{self, WM_APP_DESKTOP_CHANGED, WM_APP_DESKTOP_DBL, WM_APP_FOREGROUND, WM_APP_PORTAL_CHANGED};
 use crate::win::ipc::{self, Request, WM_APP_IPC};
 use crate::win::icons::WM_APP_ICONS;
 use crate::win::{icons, shell, WStr};
@@ -31,6 +31,15 @@ const WM_APP_TRAY: u32 = WM_APP + 2;
 const T_SAVE: usize = 1;
 const T_SYNC: usize = 2;
 const T_CHECK: usize = 3;
+const T_PORTAL: usize = 4;
+const T_DISPLAY: usize = 5;
+
+/// Bir klasör portalı sekmesinin çalışma durumu
+pub struct Portal {
+    pub root: String,
+    pub cur: String,
+    pub items: Vec<String>,
+}
 
 pub struct App {
     pub cfg: Config,
@@ -46,6 +55,9 @@ pub struct App {
     deferred: Vec<Box<dyn FnOnce()>>,
     taskbar_created: u32,
     tray_added: bool,
+    pub portals: HashMap<String, Portal>,
+    watched: std::collections::HashSet<String>,
+    pub layout_sig: String,
 }
 
 static mut APP_PTR: *mut App = std::ptr::null_mut();
@@ -123,6 +135,9 @@ pub fn main() -> i32 {
         deferred: vec![],
         taskbar_created: unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) },
         tray_added: false,
+        portals: HashMap::new(),
+        watched: Default::default(),
+        layout_sig: String::new(),
     });
     unsafe {
         APP_PTR = Box::into_raw(app_box);
@@ -185,6 +200,18 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             a.schedule_sync();
             LRESULT(0)
         }
+        WM_APP_PORTAL_CHANGED => {
+            unsafe {
+                SetTimer(Some(h), T_PORTAL, 300, None);
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            unsafe {
+                SetTimer(Some(h), T_DISPLAY, 1500, None);
+            }
+            LRESULT(0)
+        }
         WM_APP_IPC => {
             let req = unsafe { Box::from_raw(l.0 as *mut Request) };
             let res = a.handle_command(&req.payload);
@@ -216,6 +243,18 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     a.sync();
                 }
                 T_CHECK => a.periodic_check(),
+                T_PORTAL => {
+                    unsafe {
+                        let _ = KillTimer(Some(h), T_PORTAL);
+                    }
+                    a.reload_portals();
+                }
+                T_DISPLAY => {
+                    unsafe {
+                        let _ = KillTimer(Some(h), T_DISPLAY);
+                    }
+                    a.on_display_change();
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -243,6 +282,9 @@ pub fn dnd_over(hwnd: HWND, info: &DropInfo, x: i32, y: i32, enter: bool) -> u32
     if info.paths.is_empty() {
         return EFFECT_NONE;
     }
+    if fw.d().active_tab().is_portal() {
+        return EFFECT_MOVE;
+    }
     if info.internal { EFFECT_MOVE } else { EFFECT_LINK }
 }
 
@@ -258,6 +300,11 @@ pub fn dnd_drop(hwnd: HWND, info: &DropInfo, _x: i32, _y: i32) -> u32 {
     let idx = fw.take_drop_index();
     let fid = fw.id.clone();
     let paths = info.paths.clone();
+    let tid = fw.d().active_tab().id.clone();
+    if let Some((_, cur)) = a.portal_cur(&tid) {
+        a.drop_into_portal(&paths, &cur);
+        return EFFECT_MOVE;
+    }
     if info.internal {
         a.move_items(&paths, &fid, idx);
         EFFECT_MOVE
@@ -286,6 +333,15 @@ impl App {
         } else {
             core::sync(&mut self.cfg, &present);
         }
+        // ekran düzeni: kapalıyken monitör değiştiyse kayıtlı yerleşimi uygula
+        self.layout_sig = shell::monitor_signature();
+        if self.cfg.data.general.auto_layout && !self.cfg.data.last_layout.is_empty() && self.cfg.data.last_layout != self.layout_sig {
+            if !core::restore_layout(&mut self.cfg, &self.layout_sig) {
+                core::clamp_to(&mut self.cfg, &shell::work_areas());
+            }
+            crate::util::log(&format!("ekran düzeni değişmiş: {}", core::describe_signature(&self.layout_sig)));
+        }
+        self.cfg.data.last_layout = self.layout_sig.clone();
         let _ = self.cfg.save();
         self.cfg.daily_backup();
         let ids: Vec<String> = self.cfg.data.fences.iter().map(|f| f.id.clone()).collect();
@@ -402,8 +458,158 @@ impl App {
         }
     }
 
-    pub fn save_now(&self) {
+    pub fn save_now(&mut self) {
+        if self.cfg.data.general.auto_layout && !self.layout_sig.is_empty() {
+            let sig = self.layout_sig.clone();
+            core::remember_layout(&mut self.cfg, &sig);
+            self.cfg.data.last_layout = sig;
+        }
         let _ = self.cfg.save();
+    }
+
+    // ------------------------------------------------------------ display layouts
+    fn on_display_change(&mut self) {
+        let sig = shell::monitor_signature();
+        if sig == self.layout_sig {
+            return;
+        }
+        crate::util::log(&format!("ekran düzeni değişti: {}", core::describe_signature(&sig)));
+        if self.cfg.data.general.auto_layout {
+            // eski düzenin son hali kayıtlı kalsın
+            let old = self.layout_sig.clone();
+            core::remember_layout(&mut self.cfg, &old);
+            self.layout_sig = sig.clone();
+            if !core::restore_layout(&mut self.cfg, &sig) {
+                core::clamp_to(&mut self.cfg, &shell::work_areas());
+            }
+            for fw in self.fences.iter_mut() {
+                fw.temp_open = false;
+                fw.refresh();
+            }
+            self.save();
+        } else {
+            self.layout_sig = sig;
+            if core::clamp_to(&mut self.cfg, &shell::work_areas()) {
+                self.refresh_views();
+                self.save();
+            }
+        }
+        self.settings_changed();
+    }
+
+    // ------------------------------------------------------------ folder portals
+    /// Sekmenin portal öğeleri (gerekirse ilk kez listeler).
+    pub fn portal_items(&mut self, tid: &str, folder: &str, sort: Option<&str>) -> &Vec<String> {
+        let need = match self.portals.get(tid) {
+            Some(p) => p.root != folder,
+            None => true,
+        };
+        if need {
+            self.portals.insert(tid.to_string(), Portal { root: folder.to_string(), cur: folder.to_string(), items: core::portal_list(folder, sort) });
+            self.watch(folder);
+        }
+        &self.portals.get(tid).unwrap().items
+    }
+
+    fn watch(&mut self, dir: &str) {
+        if self.watched.insert(dir.to_lowercase()) {
+            hooks::watch_dirs_msg(vec![dir.to_string()], WM_APP_PORTAL_CHANGED);
+        }
+    }
+
+    pub fn reload_portals(&mut self) {
+        let tabs: HashMap<String, Option<String>> = self
+            .cfg
+            .data
+            .fences
+            .iter()
+            .flat_map(|f| f.tabs.iter().filter(|t| t.is_portal()).map(|t| (t.id.clone(), t.sort.clone())))
+            .collect();
+        self.portals.retain(|k, _| tabs.contains_key(k));
+        for (tid, p) in self.portals.iter_mut() {
+            if !std::path::Path::new(&p.cur).is_dir() {
+                p.cur = p.root.clone();
+            }
+            p.items = core::portal_list(&p.cur, tabs.get(tid).and_then(|s| s.as_deref()));
+        }
+        for fw in self.fences.iter_mut() {
+            fw.refresh();
+        }
+    }
+
+    pub fn portal_enter(&mut self, fid: &str, dir: &str) {
+        let Some(t) = self.cfg.fence(fid).map(|f| f.active_tab().clone()) else { return };
+        if let Some(p) = self.portals.get_mut(&t.id) {
+            p.cur = dir.to_string();
+            p.items = core::portal_list(dir, t.sort.as_deref());
+        }
+        self.watch(dir);
+        if let Some(w) = self.win(fid) {
+            w.on_portal_navigated();
+        }
+    }
+
+    pub fn portal_back(&mut self, fid: &str) {
+        let Some(t) = self.cfg.fence(fid).map(|f| f.active_tab().clone()) else { return };
+        let Some(p) = self.portals.get(&t.id) else { return };
+        if p.cur == p.root {
+            return;
+        }
+        let parent = std::path::Path::new(&p.cur).parent().map(|x| x.to_string_lossy().to_string()).unwrap_or(p.root.clone());
+        let target = if parent.len() < p.root.len() { p.root.clone() } else { parent };
+        self.portal_enter(fid, &target);
+    }
+
+    /// Portalın şu an gösterdiği klasör (sekme portal değilse None)
+    pub fn portal_cur(&self, tid: &str) -> Option<(String, String)> {
+        self.portals.get(tid).map(|p| (p.root.clone(), p.cur.clone()))
+    }
+
+    pub fn new_portal(&mut self, x: i32, y: i32) {
+        let Some(folder) = shell::pick_folder(None, &tr("Portal olarak gösterilecek klasörü seçin")) else { return };
+        let name = std::path::Path::new(&folder).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(folder.clone());
+        let scale = shell::dpi_at(x, y);
+        let id = self.cfg.new_fence(&name, x - (40.0 * scale) as i32, y - (16.0 * scale) as i32, (300.0 * scale) as i32, (260.0 * scale) as i32, false);
+        self.cfg.fence_mut(&id).unwrap().tabs[0].folder = Some(folder);
+        self.create_window(&id);
+        self.save();
+        self.settings_changed();
+    }
+
+    pub fn set_portal_folder(&mut self, tid: &str, folder: Option<String>) {
+        if let Some(t) = self.cfg.tab_mut(tid) {
+            if let Some(f) = &folder {
+                t.name = std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(t.name.clone());
+                t.catch_all = false;
+                // içindeki masaüstü öğeleri Masaüstü bölmesine döner
+                let items = std::mem::take(&mut t.items);
+                if let Some(c) = self.cfg.catch_all_tab() {
+                    self.cfg.tab_mut(&c).unwrap().items.extend(items);
+                } else {
+                    self.cfg.data.loose.extend(items);
+                }
+            }
+        }
+        if let Some(t) = self.cfg.tab_mut(tid) {
+            t.folder = folder;
+        }
+        self.portals.remove(tid);
+        if folder_is_none(&self.cfg, tid) {
+            core::sync(&mut self.cfg, &shell::scan_desktop());
+        }
+        self.refresh_views();
+        self.save();
+    }
+
+    /// Dosyaları bir portal klasörüne taşır/kopyalar
+    fn drop_into_portal(&mut self, paths: &[String], dir: &str) {
+        let paths: Vec<String> = paths.iter().filter(|p| std::path::Path::new(p).parent().map(|x| x.to_string_lossy() != dir).unwrap_or(true)).cloned().collect();
+        if paths.is_empty() {
+            return;
+        }
+        shell::move_or_copy_into(&paths, dir);
+        self.reload_portals();
+        self.schedule_sync();
     }
 
     pub fn schedule_sync(&self) {
@@ -897,13 +1103,21 @@ impl App {
             }
         }
         icons::invalidate(Some(path));
+        self.reload_portals();
         self.refresh_views();
         self.save();
     }
 
     pub fn sort_tab(&mut self, fid: &str, how: &str) {
         if let Some(f) = self.cfg.fence_mut(fid) {
-            desktop::sort_items(&mut f.active_tab_mut().items, how);
+            let t = f.active_tab_mut();
+            if t.is_portal() {
+                t.sort = Some(how.to_string());
+                self.save();
+                self.reload_portals();
+                return;
+            }
+            desktop::sort_items(&mut t.items, how);
         }
         if let Some(w) = self.win(fid) {
             w.refresh();
@@ -1033,12 +1247,34 @@ impl App {
             let docked = f.docked;
             m.item(&tr(if docked { "Üstten ayır" } else { "Ekranın üstüne yasla" }), move || app().dock(&id, !docked));
         }
-        {
+        if tab.is_portal() {
+            let (t1, t2, t3) = (tid.to_string(), tid.to_string(), tid.to_string());
+            let cur = self.portal_cur(tid).map(|c| c.1).or(tab.folder.clone()).unwrap_or_default();
+            let mut pm = m.sub(&tr("Klasör portalı"));
+            pm.item(&tr("Klasörü Gezgin'de aç"), move || shell::shell_execute(&cur, None));
+            pm.item(&tr("Klasörü değiştir…"), move || {
+                if let Some(f) = shell::pick_folder(None, &tr("Portal olarak gösterilecek klasörü seçin")) {
+                    app().set_portal_folder(&t1, Some(f));
+                }
+            });
+            pm.item(&tr("Yenile"), move || {
+                let _ = &t3;
+                app().reload_portals();
+            });
+            pm.item(&tr("Normal bölmeye dönüştür"), move || app().set_portal_folder(&t2, None));
+        } else {
             let t = tid.to_string();
             m.check(&tr("Masaüstü bölmesi (sınıflanmayanlar buraya)"), tab.catch_all, move || app().set_catch_all(&t));
+            let t2 = tid.to_string();
+            m.item(&tr("Bu sekmeyi klasör portalı yap…"), move || {
+                if let Some(f) = shell::pick_folder(None, &tr("Portal olarak gösterilecek klasörü seçin")) {
+                    app().set_portal_folder(&t2, Some(f));
+                }
+            });
         }
         m.sep();
         m.item(&tr("Yeni bölme"), move || app().new_fence(x, y));
+        m.item(&tr("Yeni klasör portalı…"), move || app().new_portal(x, y));
         {
             let id = id.clone();
             m.item(&tr("Bölmeyi sil…"), move || app().delete_fence(&id));
@@ -1056,6 +1292,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        let portal = self.cfg.fence(fid).map(|f| f.active_tab().is_portal()).unwrap_or(false);
         let mut m = Menu::new();
         let single = (paths.len() == 1).then(|| paths[0].clone());
         {
@@ -1079,11 +1316,11 @@ impl App {
                 }
             });
         }
-        {
+        if !portal {
             let cur_tab = self.cfg.fence(fid).map(|f| f.active_tab().id.clone()).unwrap_or_default();
             let mut mv = m.sub(&tr("Şuraya taşı"));
             for (ffid, tid, label) in self.cfg.all_tabs() {
-                if tid == cur_tab {
+                if tid == cur_tab || !core::is_desktop_tab(&self.cfg, &tid) {
                     continue;
                 }
                 let p = paths.clone();
@@ -1104,7 +1341,7 @@ impl App {
                 }
             });
         }
-        {
+        if !portal {
             let p = paths.clone();
             m.item(&tr("Bölmeden çıkar"), move || app().remove_from_fence(&p));
         }
@@ -1122,6 +1359,7 @@ impl App {
     pub fn area_menu(&mut self, fid: &str, x: i32, y: i32) {
         let mut m = Menu::new();
         m.item(&tr("Yeni bölme"), move || app().new_fence(x, y));
+        m.item(&tr("Yeni klasör portalı…"), move || app().new_portal(x, y));
         {
             let id = fid.to_string();
             m.item(&tr("Yeni sekme"), move || app().add_tab(&id));
@@ -1147,6 +1385,10 @@ impl App {
         m.item(&tr("Yeni bölme"), || {
             let w = shell::primary_monitor().work;
             app().new_fence((w.left + w.right) / 2, (w.top + w.bottom) / 2);
+        });
+        m.item(&tr("Yeni klasör portalı…"), || {
+            let w = shell::primary_monitor().work;
+            app().new_portal((w.left + w.right) / 2, (w.top + w.bottom) / 2);
         });
         m.item(&tr(if self.hidden_all { "Bölmeleri göster" } else { "Bölmeleri gizle" }), || app().toggle_hidden());
         m.item(&tr("Masaüstünü yeniden tara"), || app().sync());
@@ -1233,4 +1475,8 @@ impl App {
         }
         res
     }
+}
+
+fn folder_is_none(cfg: &Config, tid: &str) -> bool {
+    cfg.find_tab(tid).map(|(fi, ti)| cfg.data.fences[fi].tabs[ti].folder.is_none()).unwrap_or(true)
 }

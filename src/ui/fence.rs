@@ -38,6 +38,7 @@ enum Press {
     Item { idx: usize, x: f32, y: f32, ctrl: bool },
     Tab { idx: usize, x: f32, y: f32, dragging: bool, side: bool },
     Chevron,
+    Back,
     Band { x: f32, y: f32 },
 }
 
@@ -70,6 +71,10 @@ pub struct FenceWin {
     sizemove_start: Option<RECT>,
     tracking: bool,
     pub dragging_items: bool,
+    /// Ekranda gösterilen öğeler (portal içeriği ve arama süzgeci uygulanmış)
+    shown: Vec<String>,
+    filter: String,
+    searching: bool,
 }
 
 pub fn register() {
@@ -130,6 +135,9 @@ impl FenceWin {
             sizemove_start: None,
             tracking: false,
             dragging_items: false,
+            shown: vec![],
+            filter: String::new(),
+            searching: false,
         });
         shell::extend_frame(hwnd);
         shell::set_round_corners(hwnd, true);
@@ -272,8 +280,69 @@ impl FenceWin {
         (cols, cwe, ch)
     }
 
-    fn items(&self) -> &'static Vec<String> {
-        &self.d().active_tab().items
+    fn items(&self) -> &Vec<String> {
+        &self.shown
+    }
+
+    /// Gösterilecek öğeleri yeniden hesaplar: portal klasörü ya da sekme öğeleri, sonra arama süzgeci.
+    fn recompute(&mut self) {
+        let t = self.d().active_tab();
+        let base: Vec<String> = match &t.folder {
+            Some(f) => app().portal_items(&t.id, f, t.sort.as_deref()).clone(),
+            None => t.items.clone(),
+        };
+        let q = self.filter.to_lowercase();
+        self.shown = if q.is_empty() {
+            base
+        } else {
+            base.into_iter().filter(|p| desktop::display_name(p).to_lowercase().contains(&q)).collect()
+        };
+    }
+
+    /// Portalda alt klasördeysek (kök, geçerli)
+    fn portal_sub(&self) -> Option<(String, String)> {
+        let t = self.d().active_tab();
+        t.folder.as_ref()?;
+        app().portal_cur(&t.id).filter(|(root, cur)| root != cur)
+    }
+
+    fn back_rect(&self) -> Rect {
+        let tr = self.title_rect();
+        Rect::new(tr.x + 2.0, tr.y, 26.0, tr.h)
+    }
+
+    fn search_rect(&self) -> Rect {
+        let tr = self.title_rect();
+        let chev = self.chevron_rect();
+        Rect::new(tr.x + 4.0, tr.y + 5.0, (chev.x - 38.0 - tr.x).max(60.0), tr.h - 10.0)
+    }
+
+    pub fn end_search(&mut self) {
+        if self.searching || !self.filter.is_empty() {
+            self.searching = false;
+            self.filter.clear();
+            self.recompute();
+            self.invalidate();
+        }
+    }
+
+    pub fn on_portal_navigated(&mut self) {
+        self.filter.clear();
+        self.searching = false;
+        self.sel.clear();
+        self.scroll = 0.0;
+        self.refresh();
+    }
+
+    fn title_label(&self) -> String {
+        let t = self.d().active_tab();
+        match self.portal_sub() {
+            Some((root, cur)) => {
+                let rel = cur.get(root.len()..).unwrap_or("").trim_start_matches(['\\', '/']).replace(['\\', '/'], " › ");
+                format!("{} › {}", t.name, rel)
+            }
+            None => t.name.clone(),
+        }
     }
 
     fn cell_rect(&self, i: usize) -> Rect {
@@ -319,16 +388,18 @@ impl FenceWin {
         let d = self.d();
         let g = &app().cfg.data.general;
         let font = Font::bold(self.title_pt());
+        let back = if self.portal_sub().is_some() { 26.0 } else { 0.0 };
+        let label = self.title_label();
         let Some(c) = self.canvas.as_mut() else { return vec![] };
         if d.tabs.len() > 1 && g.tabbar == "top" {
-            let avail = tr.w - 64.0 - 8.0;
+            let avail = tr.w - 64.0 - 8.0 - back;
             let mut widths: Vec<f32> = d.tabs.iter().map(|t| c.text_width(&t.name, font) + 22.0).collect();
             let total: f32 = widths.iter().sum();
             if total > avail {
                 let k = avail / total.max(1.0);
                 widths = widths.iter().map(|w| (w * k).max(36.0)).collect();
             }
-            let mut x = tr.x + 6.0;
+            let mut x = tr.x + 6.0 + back;
             return widths
                 .iter()
                 .map(|w| {
@@ -338,14 +409,13 @@ impl FenceWin {
                 })
                 .collect();
         }
-        let name = &d.active_tab().name;
-        let w = (c.text_width(name, font) + 22.0).min(tr.w - 66.0);
+        let w = (c.text_width(&label, font) + 22.0).min(tr.w - 66.0 - back);
         let x = match g.title_align.as_str() {
             "center" => tr.x + (tr.w - w) / 2.0,
             "right" => tr.right() - 62.0 - w,
-            _ => tr.x + 4.0,
+            _ => tr.x + 4.0 + back,
         };
-        vec![Rect::new(x.max(tr.x + 4.0), tr.y, w, tr.h)]
+        vec![Rect::new(x.max(tr.x + 4.0 + back), tr.y, w, tr.h)]
     }
 
     fn chevron_rect(&self) -> Rect {
@@ -438,6 +508,7 @@ impl FenceWin {
     /// Veri değişti: boyut/konum/görünüm yenile
     pub fn refresh(&mut self) {
         let d = self.d();
+        self.recompute();
         let tab_items = self.items().clone();
         self.sel.retain(|p| tab_items.contains(p));
         self.scroll = self.scroll.min(self.max_scroll());
@@ -593,6 +664,8 @@ impl FenceWin {
         let d = self.d_mut();
         if i < d.tabs.len() && i != d.active {
             d.active = i;
+            self.filter.clear();
+            self.searching = false;
             self.sel.clear();
             self.hover_item = None;
             self.scroll = 0.0;
@@ -666,6 +739,14 @@ impl FenceWin {
     // ============================================================ paint
     fn paint(&mut self) {
         self.ensure_canvas();
+        self.recompute();
+        let shown = self.shown.clone();
+        let label = self.title_label();
+        let sub = self.portal_sub().is_some();
+        let back_r = self.back_rect();
+        let search_r = self.search_rect();
+        let searching = self.searching;
+        let filter = self.filter.clone();
         let tab_rects = self.tab_rects();
         let pal = self.pal();
         let g = app().cfg.data.general.clone();
@@ -680,7 +761,7 @@ impl FenceWin {
         let side = self.side_visible();
         let icon_px = self.icon_px();
         let chev = self.chevron_rect();
-        let cells: Vec<Rect> = (0..d.active_tab().items.len()).map(|i| self.cell_rect(i)).collect();
+        let cells: Vec<Rect> = (0..shown.len()).map(|i| self.cell_rect(i)).collect();
         let max_scroll = self.max_scroll();
         let content_h = self.content_h(items_r.w);
         let opacity = self.opacity;
@@ -705,7 +786,28 @@ impl FenceWin {
         // ---- başlık
         let multi = tab_rects.len() > 1;
         let tfont = Font::bold(tpt);
-        if title_a > 0.0 {
+        if title_a > 0.0 && searching {
+            // arama kutusu başlığın yerini alır
+            c.fill_rrect(search_r, 6.0, pal.hover);
+            c.text("\u{E721}", Rect::new(search_r.x + 8.0, search_r.y, 18.0, search_r.h), Font::icons(11.0), pal.title, HAlign::Left, VAlign::Center, 1);
+            let tx = Rect::new(search_r.x + 28.0, search_r.y, search_r.w - 34.0, search_r.h);
+            if filter.is_empty() {
+                let mut ph = pal.title;
+                ph.a = 0.5;
+                c.text(&tr("Bu bölmede ara…"), tx, Font::ui(tpt - 0.5), ph, HAlign::Left, VAlign::Center, 1);
+            } else {
+                let shown_text = format!("{filter}▏");
+                c.text(&shown_text, tx, Font::ui(tpt - 0.5), pal.title, HAlign::Left, VAlign::Center, 1);
+            }
+        }
+        if title_a > 0.0 && sub && !searching {
+            let mut bc = pal.title;
+            bc.a = 0.85;
+            let (cx, cy) = (back_r.cx(), back_r.cy());
+            c.line(cx + 2.0, cy - 5.0, cx - 3.0, cy, bc, 1.6);
+            c.line(cx - 3.0, cy, cx + 2.0, cy + 5.0, bc, 1.6);
+        }
+        if title_a > 0.0 && !searching {
             for (i, r) in tab_rects.iter().enumerate() {
                 let t = if multi { &d.tabs[i] } else { d.active_tab() };
                 let active = !multi || i == d.active;
@@ -717,7 +819,8 @@ impl FenceWin {
                     c.fill_rrect(Rect::new(r.x + 2.0, r.y + 5.0, r.w - 4.0, r.h - 10.0), 5.0, pal.hover);
                 }
                 let tr = Rect::new(r.x + 10.0, r.y, r.w - 16.0, r.h);
-                let text = c.elide(&t.name, tfont, tr.w);
+                let name = if multi { t.name.clone() } else { label.clone() };
+                let text = c.elide(&name, tfont, tr.w);
                 if pal.dark {
                     c.text(&text, tr.translate(0.0, 1.0), tfont, Color::rgba(0, 0, 0, 110), HAlign::Left, VAlign::Center, 1);
                 }
@@ -727,10 +830,12 @@ impl FenceWin {
                     c.fill_rrect(Rect::new(tr.x, r.bottom() - 5.0, tw, 3.0), 1.5, pal.indicator);
                 }
             }
+        }
+        if title_a > 0.0 {
             let mut dim = pal.title;
             dim.a = 0.55;
             let cnt = Rect::new(chev.x - 32.0, chev.y, 30.0, chev.h);
-            c.text(&d.active_tab().items.len().to_string(), cnt, Font::ui((tpt - 1.5).max(10.0)), dim, HAlign::Right, VAlign::Center, 1);
+            c.text(&shown.len().to_string(), cnt, Font::ui((tpt - 1.5).max(10.0)), dim, HAlign::Right, VAlign::Center, 1);
             c.chevron(chev.cx(), chev.cy(), open && !d.rolled, dim);
         }
         if open && h > (th + 2.0 * M) + 4.0 && title_a > 0.0 {
@@ -771,7 +876,7 @@ impl FenceWin {
                 _ => 0.42,
             };
             let real_px = (icon_px * self.scale).round() as u32;
-            for (i, path) in d.active_tab().items.iter().enumerate() {
+            for (i, path) in shown.iter().enumerate() {
                 let r = cells[i];
                 if r.bottom() < items_r.y || r.y > items_r.bottom() {
                     continue;
@@ -820,10 +925,17 @@ impl FenceWin {
                 c.fill_rect(b, pal.indicator.alpha(0.18));
                 c.stroke_rrect(b, 0.0, pal.indicator.alpha(0.65), 1.0);
             }
-            if d.active_tab().items.is_empty() && self.drop_index.is_none() {
+            if shown.is_empty() && self.drop_index.is_none() {
                 let mut col = pal.text;
                 col.a = 0.45;
-                c.text(&tr("Dosyaları buraya sürükleyin"), items_r.inset(8.0, 8.0), Font::ui(12.0), col, HAlign::Center, VAlign::Center, 0);
+                let hint = if !filter.is_empty() {
+                    tr("Eşleşme yok")
+                } else if d.active_tab().is_portal() {
+                    tr("Bu klasör boş")
+                } else {
+                    tr("Dosyaları buraya sürükleyin")
+                };
+                c.text(&hint, items_r.inset(8.0, 8.0), Font::ui(12.0), col, HAlign::Center, VAlign::Center, 0);
             }
             c.pop_clip();
             // kaydırma çubuğu
@@ -1030,7 +1142,12 @@ impl FenceWin {
                 let (x, y) = (x as f32 / self.scale, y as f32 / self.scale);
                 if let Some(i) = self.item_at(x, y) {
                     let p = self.items()[i].clone();
-                    app().open_items(&[p]);
+                    if self.d().active_tab().is_portal() && std::path::Path::new(&p).is_dir() {
+                        let id = self.id.clone();
+                        defer(Box::new(move || app().portal_enter(&id, &p)));
+                    } else {
+                        app().open_items(&[p]);
+                    }
                 } else if let Some(i) = self.side_tab_at(x, y) {
                     self.begin_rename_tab(i);
                 } else if self.title_rect().contains(x, y) && !self.chevron_rect().contains(x, y) {
@@ -1119,7 +1236,14 @@ impl FenceWin {
                 }
                 Some(LRESULT(0))
             }
+            WM_CHAR => {
+                self.on_char(w.0 as u32);
+                Some(LRESULT(0))
+            }
             WM_ACTIVATE => {
+                if (w.0 & 0xffff) as u32 == WA_INACTIVE {
+                    self.end_search();
+                }
                 if (w.0 & 0xffff) as u32 == WA_INACTIVE && !app().on_top {
                     let h = self.hwnd;
                     defer(Box::new(move || shell::send_to_bottom(h)));
@@ -1155,7 +1279,10 @@ impl FenceWin {
             }
         }
         if self.title_rect().contains(x, y) && !d.lock {
-            if self.chevron_rect().contains(x, y) {
+            if self.chevron_rect().contains(x, y) || self.searching {
+                return HTCLIENT;
+            }
+            if self.portal_sub().is_some() && self.back_rect().contains(x, y) {
                 return HTCLIENT;
             }
             let rects = self.tab_rects();
@@ -1272,7 +1399,7 @@ impl FenceWin {
                     self.invalidate();
                     return;
                 }
-                Press::Chevron => return,
+                Press::Chevron | Press::Back => return,
             }
         }
         let hi = self.item_at(x, y);
@@ -1307,6 +1434,10 @@ impl FenceWin {
         }
         if self.chevron_rect().contains(x, y) && self.title_rect().contains(x, y) {
             self.press = Some(Press::Chevron);
+            return;
+        }
+        if self.portal_sub().is_some() && !self.searching && self.back_rect().contains(x, y) {
+            self.press = Some(Press::Back);
             return;
         }
         if self.title_rect().contains(x, y) {
@@ -1347,6 +1478,12 @@ impl FenceWin {
         }
         let p = self.press.take();
         match p {
+            Some(Press::Back) => {
+                if self.back_rect().contains(x, y) {
+                    let id = self.id.clone();
+                    defer(Box::new(move || app().portal_back(&id)));
+                }
+            }
             Some(Press::Chevron) => {
                 if self.chevron_rect().contains(x, y) {
                     self.toggle_roll();
@@ -1395,13 +1532,58 @@ impl FenceWin {
             self.begin_rename_item(&paths[0]);
         } else if vk == VK_RETURN.0 && !paths.is_empty() {
             app().open_items(&paths);
+        } else if vk == VK_RETURN.0 && self.searching && !self.shown.is_empty() {
+            let first = self.shown[0].clone();
+            app().open_items(&[first]);
+        } else if vk == b'F' as u16 && ctrl {
+            self.searching = true;
+            self.invalidate();
         } else if vk == b'A' as u16 && ctrl {
             self.sel = self.items().clone();
             self.invalidate();
         } else if vk == VK_ESCAPE.0 {
-            self.sel.clear();
-            self.invalidate();
+            if self.searching {
+                self.end_search();
+            } else {
+                self.sel.clear();
+                self.invalidate();
+            }
         }
+    }
+
+    /// Yazılan karakter: bölme içinde arama. Geri tuşu portalda üst klasöre çıkar.
+    fn on_char(&mut self, ch: u32) {
+        if ch == 8 {
+            if !self.filter.is_empty() {
+                self.filter.pop();
+                self.after_filter();
+            } else if !self.searching && self.portal_sub().is_some() {
+                let id = self.id.clone();
+                defer(Box::new(move || app().portal_back(&id)));
+            }
+            return;
+        }
+        if ch < 32 || ch == 127 {
+            return;
+        }
+        if let Some(c) = char::from_u32(ch) {
+            self.searching = true;
+            self.filter.push(c);
+            self.after_filter();
+        }
+    }
+
+    fn after_filter(&mut self) {
+        self.scroll = 0.0;
+        self.sel.clear();
+        self.hover_item = None;
+        self.recompute();
+        if let Some(first) = self.shown.first().cloned() {
+            if !self.filter.is_empty() {
+                self.sel = vec![first];
+            }
+        }
+        self.invalidate();
     }
 
     // ============================================================ drag&drop target
@@ -1410,7 +1592,11 @@ impl FenceWin {
             self.set_temp_open(true);
         }
         let (x, y) = self.to_dip(sx, sy);
-        let idx = if self.items_rect().contains(x, y) { Some(self.insert_index(x, y)) } else { Some(self.items().len()) };
+        let idx = if self.items_rect().contains(x, y) && self.filter.is_empty() {
+            Some(self.insert_index(x, y))
+        } else {
+            Some(self.items().len())
+        };
         if idx != self.drop_index {
             self.drop_index = idx;
             self.invalidate();

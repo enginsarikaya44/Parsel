@@ -8,6 +8,7 @@ description: Use when the user asks to organize, tidy, group or restyle their Wi
 Parsel (Rust edition, same CLI) shows the Windows desktop's items inside glass panels called **fences**. A fence can hold several **tabs**.
 One tab is the **desktop fence** (`desktop_fence: true`): items that match no rule land there.
 Files are never moved or deleted by these commands; only where they are *shown* changes.
+A tab with a `folder` is a **folder portal**: it shows that folder's live contents (create with `fence.create name=… folder=<path>`); its items cannot be changed with `item.move`.
 
 ## Always start with
 

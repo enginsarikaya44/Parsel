@@ -94,6 +94,9 @@ enum Act {
     CopyCli,
     ShowIcons,
     Rescan,
+    PortalPick,
+    PortalClear,
+    NewPortal,
 }
 
 #[derive(Clone)]
@@ -435,6 +438,18 @@ impl SettingsWin {
         };
         let ftoggle = |key: &'static str| Ctrl::Toggle(fv[key].as_bool().unwrap_or(false), Act::Fence(key));
         r.push(Self::card("name", "Bölme adı", if f.tabs.len() > 1 { Some("Etkin sekmenin adı") } else { None }, Ctrl::Edit(EditKey::FenceName, f.active_tab().name.clone(), 240.0)));
+        let tab = f.active_tab();
+        match &tab.folder {
+            Some(folder) => r.push(Row::Card {
+                icon: "file",
+                title: tr("Klasör portalı"),
+                desc: Some(folder.clone()),
+                ctrl: Ctrl::Buttons(vec![(tr("Klasörü değiştir…"), false, Act::PortalPick), (tr("Normal bölmeye dönüştür"), false, Act::PortalClear)]),
+                enabled: true,
+            }),
+            None => r.push(Self::card("file", "Klasör portalı", Some("Bu sekmede masaüstü yerine bir klasörün içeriğini canlı gösterin; alt klasörlere çift tıklayarak girilir"),
+                Ctrl::Button(tr("Klasör seç…"), false, Act::PortalPick))),
+        }
         r.push(Row::H2(tr("Görünüm")));
         r.push(Self::card("contrast", "Opaklık", Some("Varsayılan: masaüstü içinden görünür. Daha opak: düz bir arka plan ekler. Tamamen saydam: cam yalnızca üzerine gelince görünür"),
             fcombo("opacity", opts(&[("default", "Varsayılan"), ("solid", "Daha opak"), ("transparent", "Tamamen saydam")]))));
@@ -457,7 +472,7 @@ impl SettingsWin {
         r.push(Self::card("up", "Ekranın üstüne yasla", Some("Üstte toplanır; üzerine gelince çekmece gibi açılır"),
             Ctrl::Button(tr(if f.docked { "Ayır" } else { "Yasla" }), false, Act::Dock)));
         r.push(Row::Space(8.0));
-        r.push(Row::Buttons(vec![(tr("Yeni bölme"), false, Act::NewFence), (tr("Yeni sekme"), false, Act::NewTab), (tr("Bölmeyi sil…"), false, Act::DeleteFence)]));
+        r.push(Row::Buttons(vec![(tr("Yeni bölme"), false, Act::NewFence), (tr("Yeni klasör portalı…"), false, Act::NewPortal), (tr("Yeni sekme"), false, Act::NewTab), (tr("Bölmeyi sil…"), false, Act::DeleteFence)]));
         r.push(Row::Space(30.0));
         r
     }
@@ -499,6 +514,15 @@ impl SettingsWin {
             });
         }
         r.push(Row::H2(tr("Birden çok ekran")));
+        let sig = app().layout_sig.clone();
+        r.push(Row::Card {
+            icon: "monitor",
+            title: tr("Ekran düzenine göre otomatik yerleşim"),
+            desc: Some(trf("Monitör takılıp çıkarılınca her düzenin yerleşimi geri gelir. Geçerli: {} ekran · kayıtlı düzen: {}",
+                &[&crate::core::describe_signature(&sig), &cfg.data.layouts.len()])),
+            ctrl: Self::g_toggle("auto_layout"),
+            enabled: true,
+        });
         let mons = shell::monitors();
         let mo: Vec<(Value, String)> = mons
             .iter()
@@ -965,6 +989,26 @@ impl SettingsWin {
                 a.apply_general();
             }
             Act::Rescan => a.sync(),
+            Act::PortalPick => {
+                if let Some(fid) = self.fence_id.clone() {
+                    let tid = a.cfg.fence(&fid).map(|f| f.active_tab().id.clone());
+                    if let (Some(tid), Some(folder)) = (tid, shell::pick_folder(Some(self.hwnd), &tr("Portal olarak gösterilecek klasörü seçin"))) {
+                        a.set_portal_folder(&tid, Some(folder));
+                    }
+                }
+            }
+            Act::PortalClear => {
+                if let Some(fid) = self.fence_id.clone() {
+                    if let Some(tid) = a.cfg.fence(&fid).map(|f| f.active_tab().id.clone()) {
+                        a.set_portal_folder(&tid, None);
+                    }
+                }
+            }
+            Act::NewPortal => {
+                let w = shell::primary_monitor().work;
+                a.new_portal((w.left + w.right) / 2, (w.top + w.bottom) / 2);
+                self.fence_id = a.cfg.data.fences.last().map(|f| f.id.clone());
+            }
         }
         self.busy = false;
         if rebuild_settings {
@@ -1419,6 +1463,12 @@ fn button_label(act: &Act) -> String {
         Act::CopyCli => return "parsel-cli describe  ⧉".into(),
         Act::ShowIcons => "Windows masaüstü simgelerini göster",
         Act::Rescan => "Tara",
+        Act::PortalPick => {
+            let portal = app().settings.as_ref().and_then(|s| s.fence_id.clone()).and_then(|f| app().cfg.fence(&f).map(|x| x.active_tab().is_portal())).unwrap_or(false);
+            if portal { "Klasörü değiştir…" } else { "Klasör seç…" }
+        }
+        Act::PortalClear => "Normal bölmeye dönüştür",
+        Act::NewPortal => "Yeni klasör portalı…",
         _ => "",
     };
     tr(s)

@@ -1,6 +1,6 @@
 ; Parsel (Rust) kurulum betiği — Inno Setup 6
 #define AppName "Parsel"
-#define AppVersion "1.0.1"
+#define AppVersion "1.1.0"
 #define AppExe "parsel.exe"
 
 [Setup]

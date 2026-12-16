@@ -9,7 +9,7 @@
 Windows 11 için sekmeli, cam görünümlü masaüstü düzenleyici.<br>
 Rust ile yazıldı · tek dosya, ~1 MB · kurulum gerektirmez
 
-[Tanıtım videosu](docs/media/parsel-tanitim.mp4) · [Özellikler](#özellikler) · [İndir ve çalıştır](#i̇ndir-ve-çalıştır) · [Yapay zekâ ile kullanım](#yapay-zekânıza-yaptırın-parsel-cli) · [Derleme](#kaynaktan-derleme)
+[Tanıtım videosu](docs/media/parsel-tanitim.mp4) · [Yenilikler](CHANGELOG.md) · [Özellikler](#özellikler) · [İndir ve çalıştır](#i̇ndir-ve-çalıştır) · [Yapay zekâ ile kullanım](#yapay-zekânıza-yaptırın-parsel-cli) · [Derleme](#kaynaktan-derleme)
 
 <br>
 
@@ -56,6 +56,18 @@ Masaüstündeki kısayollar, klasörler ve belgeler zamanla birikir. Parsel bunl
 
 ## Özellikler
 
+### 📁 Klasör portalı <sup>yeni</sup>
+Bir bölme masaüstü öğeleri yerine **herhangi bir klasörü canlı olarak** gösterebilir: İndirilenler, bir proje klasörü ya da bir ağ paylaşımı. Klasörde bir şey değişince bölme kendiliğinden güncellenir.
+- Alt klasöre girmek için çift tıklayın, geri çıkmak için başlıktaki **‹** düğmesine ya da `Backspace` tuşuna basın. Başlık bulunduğunuz yolu gösterir: `Projeler › 2026 › Tasarım`.
+- Portala sürüklenen dosyalar o klasöre taşınır (farklı sürücüdeyse kopyalanır). İşlem Gezgin'deki gibi `Ctrl`+`Z` ile geri alınabilir.
+- Oluşturmak için sağ tık → *Yeni klasör portalı…* seçin ya da var olan bir sekmeyi *Bu sekmeyi klasör portalı yap…* ile dönüştürün.
+
+### 🔎 Bölme içinde arama <sup>yeni</sup>
+Bir bölmeye tıklayıp yazmaya başlayın. Başlık bir arama kutusuna dönüşür ve öğeler anında süzülür. `Enter` ilk eşleşmeyi açar, `Esc` aramayı kapatır, `Ctrl`+`F` arama kutusunu açar. Klasör portallarında da çalışır.
+
+### 🖥️ Ekran düzenine göre otomatik yerleşim <sup>yeni</sup>
+Dizüstünü harici monitöre bağlayıp ayırdığınızda bölmeler artık karışmaz. Parsel her ekran düzeni (örneğin "yalnız dizüstü" ve "dizüstü + 27 inç") için bölmelerin yerini ayrı ayrı hatırlar ve düzen değişince o düzenin yerleşimini geri yükler. Daha önce hiç görülmemiş bir düzende ekran dışında kalan bölmeler görünür alana çekilir. *Ayarlar → Düzen ve yedekler* bölümünden kapatılabilir.
+
 ### 🗂️ Sekmeler: birleştir ve ayır
 Bir bölmeyi başlığından tutup başka bir bölmenin başlığına bırakın. Hedef vurgulanır ve ikisi **sekmeli tek bölme** olur. Bir sekmeyi başlık çubuğunun dışına sürüklerseniz yeniden ayrı bir bölmeye dönüşür. Başlık içinde yatay sürükleyerek sekmeleri sıralayabilir, fare tekerleğiyle aralarında geçebilirsiniz. Sekme çubuğu üstte ya da solda bir sütunda durabilir.
 
@@ -101,7 +113,7 @@ Windows 11 görünümlü tek pencerede beş sayfa bulunur:
 |---|---|
 | 🧲 **Yaslama** | Bölmeler diğer bölmelere, ekran kenarlarına ve ekranın orta çizgilerine yaslanır, hizalama kılavuzları görünür. Serbest taşımak için `Alt` tuşunu basılı tutun. |
 | 🖱️ **Öğelerle çalışma** | Gerçek Windows simgeleri ve resim küçük resimleri gösterilir. `Ctrl` ya da alan seçerek çoklu seçim yapılır. Sürükle-bırak bölmeler arasında ve Gezgin'e/Gezgin'den, sürükleme görüntüsüyle birlikte çalışır. |
-| ⌨️ **Kısayollar** | `F2` yerinde yeniden adlandırır, `Delete` Geri Dönüşüm Kutusu'na taşır, `Enter` açar, `Ctrl`+`A` hepsini seçer, `Ctrl` + tekerlek simge boyutunu değiştirir. |
+| ⌨️ **Kısayollar** | Yazmaya başlamak arar, `F2` yerinde yeniden adlandırır, `Delete` Geri Dönüşüm Kutusu'na taşır, `Enter` açar, `Ctrl`+`A` hepsini seçer, `Ctrl` + tekerlek simge boyutunu değiştirir, `Backspace` portalda üst klasöre çıkar. |
 | 🔒 **Kilitleme** | Konum ve boyut kilitlenebilir. Tıklama ve sağ tık çalışmaya devam eder. |
 | 💾 **Anlık görüntüler** | Bütün düzeni kaydedip tek tıkla geri yükleyin. Her gün otomatik yedek alınır, JSON ile dışa/içe aktarılabilir. |
 | 🖥️ **Birden çok ekran** | İki ekran arasındaki bölmelerin yeri tek tıkla değiştirilir. |
@@ -131,6 +143,7 @@ parsel-cli rules.add field=name value=fatura to=Faturalar
 parsel-cli rules.apply                                # {"moved": 2}
 parsel-cli fence.set fence="Faturalar" key=icon_size value=large
 parsel-cli fence.merge fence="Klasörler" into="Programlar"
+parsel-cli fence.create name="İndirilenler" folder="C:\Users\sen\Downloads"   # klasör portalı
 parsel-cli set key=theme value=glass
 ```
 

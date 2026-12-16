@@ -489,3 +489,66 @@ pub fn file_dialog(save: bool, default_name: &str) -> Option<String> {
     let ok = unsafe { if save { GetSaveFileNameW(&mut ofn).as_bool() } else { GetOpenFileNameW(&mut ofn).as_bool() } };
     ok.then(|| super::from_wide(&buf))
 }
+
+// ================================================================ folders & file ops
+/// Klasör seçme iletişim kutusu
+pub fn pick_folder(owner: Option<HWND>, title: &str) -> Option<String> {
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().unwrap_or_default();
+        let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let t = WStr::new(title);
+        let _ = dlg.SetTitle(t.pcwstr());
+        dlg.Show(owner).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = from_pwstr(p);
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// Dosyaları bir klasöre taşır (aynı sürücü) ya da kopyalar (farklı sürücü). Gezgin gibi geri alınabilir.
+pub fn move_or_copy_into(paths: &[String], dest: &str) -> bool {
+    let files: Vec<&String> = paths.iter().filter(|p| !desktop::is_shell(p)).collect();
+    if files.is_empty() {
+        return false;
+    }
+    let drive = |p: &str| p.chars().take(2).collect::<String>().to_lowercase();
+    let same = files.iter().all(|p| drive(p) == drive(dest));
+    let mut from: Vec<u16> = vec![];
+    for p in &files {
+        from.extend(p.encode_utf16());
+        from.push(0);
+    }
+    from.push(0);
+    let mut to: Vec<u16> = dest.encode_utf16().collect();
+    to.push(0);
+    to.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: if same { FO_MOVE } else { FO_COPY },
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR(to.as_ptr()),
+        fFlags: FOF_ALLOWUNDO.0 as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
+}
+
+pub fn monitor_signature() -> String {
+    let rects: Vec<(i32, i32, i32, i32)> =
+        monitors().iter().map(|m| (m.rect.left, m.rect.top, m.rect.right - m.rect.left, m.rect.bottom - m.rect.top)).collect();
+    crate::core::layout_signature(&rects)
+}
+
+pub fn work_areas() -> Vec<(i32, i32, i32, i32)> {
+    let prim = primary_monitor().work;
+    let mut v: Vec<(i32, i32, i32, i32)> = vec![(prim.left, prim.top, prim.right, prim.bottom)];
+    for m in monitors() {
+        let w = (m.work.left, m.work.top, m.work.right, m.work.bottom);
+        if !v.contains(&w) {
+            v.push(w);
+        }
+    }
+    v
+}

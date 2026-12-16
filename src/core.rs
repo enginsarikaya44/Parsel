@@ -114,7 +114,7 @@ pub fn sync(cfg: &mut Config, present: &[String]) -> bool {
     }
     let catch = cfg.catch_all_tab();
     for p in new {
-        let target = desktop::match_rules(&cfg.data.rules, &p).filter(|t| cfg.find_tab(t).is_some()).or(catch.clone());
+        let target = desktop::match_rules(&cfg.data.rules, &p).filter(|t| is_desktop_tab(cfg, t)).or(catch.clone());
         match target {
             Some(tid) => cfg.tab_mut(&tid).unwrap().items.push(p),
             None => cfg.data.loose.push(p),
@@ -129,6 +129,9 @@ pub fn apply_rules_all(cfg: &mut Config, present: &[String]) -> usize {
     let mut moved = 0;
     for p in present {
         let Some(tid) = desktop::match_rules(&cfg.data.rules, p) else { continue };
+        if !is_desktop_tab(cfg, &tid) {
+            continue;
+        }
         let Some((fi, ti)) = cfg.find_tab(&tid) else { continue };
         if cfg.locate_item(p) == Some((fi, ti)) {
             continue;
@@ -148,8 +151,16 @@ pub fn apply_rules_all(cfg: &mut Config, present: &[String]) -> usize {
     moved
 }
 
-/// Öğeleri bir sekmeye taşır (aynı sekmedeki sıralamayı korur).
+/// Sekme var ve klasör portalı değil mi?
+pub fn is_desktop_tab(cfg: &Config, tid: &str) -> bool {
+    cfg.find_tab(tid).map(|(fi, ti)| !cfg.data.fences[fi].tabs[ti].is_portal()).unwrap_or(false)
+}
+
+/// Öğeleri bir sekmeye taşır (aynı sekmedeki sıralamayı korur). Portal sekmelerine dokunmaz.
 pub fn move_items(cfg: &mut Config, paths: &[String], tid: &str, index: usize) {
+    if !is_desktop_tab(cfg, tid) {
+        return;
+    }
     let Some((fi, ti)) = cfg.find_tab(tid) else { return };
     let before = cfg.data.fences[fi].tabs[ti].items.iter().take(index).filter(|p| paths.contains(p)).count();
     let mut index = index.saturating_sub(before);
@@ -162,6 +173,89 @@ pub fn move_items(cfg: &mut Config, paths: &[String], tid: &str, index: usize) {
         items.insert(i, p.clone());
         index = i + 1;
     }
+}
+
+// ================================================================ klasör portalı
+pub const PORTAL_LIMIT: usize = 1000;
+
+/// Portal klasörünün içeriği: gizli dosyalar hariç, sıralanmış, en çok PORTAL_LIMIT öğe.
+pub fn portal_list(folder: &str, sort: Option<&str>) -> Vec<String> {
+    let mut items = desktop::scan_dirs(&[folder.to_string()], &[]);
+    let how = sort.unwrap_or("type");
+    desktop::sort_items(&mut items, how);
+    if how == "name" {
+        // klasörler önce
+        items.sort_by_key(|p| !std::path::Path::new(p).is_dir());
+    }
+    items.truncate(PORTAL_LIMIT);
+    items
+}
+
+// ================================================================ ekran düzenleri
+/// Ekran düzeninin imzası: ekran dikdörtgenleri, sıralı. Örn. "0,0,1920,1080;1920,0,2560,1440"
+pub fn layout_signature(rects: &[(i32, i32, i32, i32)]) -> String {
+    let mut v: Vec<(i32, i32, i32, i32)> = rects.to_vec();
+    v.sort();
+    v.iter().map(|(x, y, w, h)| format!("{x},{y},{w},{h}")).collect::<Vec<_>>().join(";")
+}
+
+/// İnsanın okuyabileceği kısa açıklama: "2 ekran (1920×1080 + 2560×1440)"
+pub fn describe_signature(sig: &str) -> String {
+    let parts: Vec<String> = sig
+        .split(';')
+        .filter_map(|p| {
+            let n: Vec<&str> = p.split(',').collect();
+            (n.len() == 4).then(|| format!("{}×{}", n[2], n[3]))
+        })
+        .collect();
+    format!("{} ({})", parts.len(), parts.join(" + "))
+}
+
+/// Geçerli yerleşimi bu ekran düzeni için kaydeder.
+pub fn remember_layout(cfg: &mut Config, sig: &str) {
+    let geoms = cfg
+        .data
+        .fences
+        .iter()
+        .map(|f| crate::config::Geom { id: f.id.clone(), x: f.x, y: f.y, w: f.w, h: f.h, rolled: f.rolled, docked: f.docked })
+        .collect();
+    cfg.data.layouts.insert(sig.to_string(), geoms);
+}
+
+/// Bu ekran düzeni için kayıtlı yerleşim varsa uygular. Uygulandıysa true.
+pub fn restore_layout(cfg: &mut Config, sig: &str) -> bool {
+    let Some(geoms) = cfg.data.layouts.get(sig).cloned() else { return false };
+    let mut any = false;
+    for g in geoms {
+        if let Some(f) = cfg.fence_mut(&g.id) {
+            (f.x, f.y, f.w, f.h, f.rolled, f.docked) = (g.x, g.y, g.w, g.h, g.rolled, g.docked);
+            any = true;
+        }
+    }
+    any
+}
+
+/// Hiçbir çalışma alanında görünmeyen bölmeleri ilk (birincil) çalışma alanına çeker.
+/// `works`: (sol, üst, sağ, alt). Değişiklik olduysa true.
+pub fn clamp_to(cfg: &mut Config, works: &[(i32, i32, i32, i32)]) -> bool {
+    let Some(&(l, t, r, b)) = works.first() else { return false };
+    let mut changed = false;
+    let mut offset = 0;
+    for f in cfg.data.fences.iter_mut() {
+        // başlığın ortası bir ekranda mı?
+        let (cx, cy) = (f.x + f.w / 2, f.y + 20);
+        let visible = works.iter().any(|&(wl, wt, wr, wb)| cx >= wl && cx < wr && cy >= wt && cy < wb);
+        if visible {
+            continue;
+        }
+        f.w = f.w.min(r - l - 48);
+        f.x = (l + 24 + offset).min(r - f.w - 24);
+        f.y = (t + 24 + offset).min(b - 60);
+        f.docked = false;
+        offset += 32;
+        changed = true;
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -227,5 +321,45 @@ mod tests {
         assert_eq!(cfg.fence(&fid).unwrap().tabs[0].items.len(), 3);
         cfg.delete_fence(&fid);
         assert_eq!(cfg.assigned_items().len(), present.len());
+    }
+
+    #[test]
+    fn portal_and_layouts() {
+        let (mut cfg, present, desk) = setup();
+        first_run_setup(&mut cfg, &present, (0, 0, 1920, 1040), 1.0);
+        // portal
+        let sub = desk.join("Projeler");
+        fs::write(sub.join("b.txt"), "x").unwrap();
+        fs::create_dir_all(sub.join("alt")).unwrap();
+        let list = portal_list(&sub.to_string_lossy(), None);
+        assert_eq!(list.len(), 2);
+        assert!(list[0].ends_with("alt"), "klasörler önce: {list:?}");
+        let fid = cfg.new_fence("Projeler", 0, 0, 200, 200, false);
+        let tid = cfg.fence(&fid).unwrap().tabs[0].id.clone();
+        cfg.tab_mut(&tid).unwrap().folder = Some(sub.to_string_lossy().to_string());
+        // kurallar ve taşıma portala yazmaz
+        cfg.data.rules.insert(0, Rule { field: "ext".into(), value: ".pdf".into(), target: Some(tid.clone()), ..Default::default() });
+        assert_eq!(apply_rules_all(&mut cfg, &present), 0);
+        move_items(&mut cfg, &present[..1], &tid, 0);
+        assert!(cfg.tab_mut(&tid).unwrap().items.is_empty());
+        cfg.set_catch_all(&tid);
+        assert_ne!(cfg.catch_all_tab(), Some(tid.clone()));
+        // ekran düzenleri
+        let one = layout_signature(&[(0, 0, 1920, 1080)]);
+        let two = layout_signature(&[(1920, 0, 2560, 1440), (0, 0, 1920, 1080)]);
+        assert_eq!(two, "0,0,1920,1080;1920,0,2560,1440");
+        assert_eq!(describe_signature(&two), "2 (1920×1080 + 2560×1440)");
+        cfg.fence_mut(&fid).unwrap().x = 2500;
+        remember_layout(&mut cfg, &two);
+        cfg.fence_mut(&fid).unwrap().x = 100;
+        remember_layout(&mut cfg, &one);
+        assert!(restore_layout(&mut cfg, &two));
+        assert_eq!(cfg.fence(&fid).unwrap().x, 2500);
+        // tek ekrana dönünce görünmeyen bölme çekilir
+        assert!(clamp_to(&mut cfg, &[(0, 0, 1920, 1040)]));
+        assert!(cfg.fence(&fid).unwrap().x < 1920);
+        assert!(!clamp_to(&mut cfg, &[(0, 0, 1920, 1040)]));
+        cfg.save().unwrap();
+        assert_eq!(Config::load(cfg.path.clone()).data.layouts.len(), 2);
     }
 }

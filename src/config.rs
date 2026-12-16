@@ -54,6 +54,7 @@ pub struct General {
     pub snap: bool,
     pub guides: bool,
     pub spacing: i32,
+    pub auto_layout: bool,
 }
 
 impl Default for General {
@@ -80,6 +81,7 @@ impl Default for General {
             snap: true,
             guides: true,
             spacing: 8,
+            auto_layout: true,
         }
     }
 }
@@ -111,11 +113,23 @@ pub struct Tab {
     pub name: String,
     pub items: Vec<String>,
     pub catch_all: bool,
+    /// Klasör portalı: masaüstü yerine bu klasörün içeriği canlı gösterilir
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Portal sıralaması: name | type | date | size
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
 }
 
 impl Default for Tab {
     fn default() -> Self {
-        Tab { id: new_id(), name: "Bölme".into(), items: vec![], catch_all: false }
+        Tab { id: new_id(), name: "Bölme".into(), items: vec![], catch_all: false, folder: None, sort: None }
+    }
+}
+
+impl Tab {
+    pub fn is_portal(&self) -> bool {
+        self.folder.is_some()
     }
 }
 
@@ -233,6 +247,23 @@ pub struct Data {
     pub loose: Vec<String>,
     pub snapshots: Vec<Snapshot>,
     pub first_run: bool,
+    /// Ekran düzeni imzası -> o düzendeki bölme yerleşimleri
+    pub layouts: std::collections::BTreeMap<String, Vec<Geom>>,
+    /// Son kullanılan ekran düzeni imzası
+    pub last_layout: String,
+}
+
+/// Bir bölmenin bir ekran düzenindeki yeri
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Geom {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub rolled: bool,
+    pub docked: bool,
 }
 
 impl Default for Data {
@@ -245,6 +276,8 @@ impl Default for Data {
             loose: vec![],
             snapshots: vec![],
             first_run: true,
+            layouts: Default::default(),
+            last_layout: String::new(),
         }
     }
 }
@@ -340,7 +373,7 @@ impl Config {
     pub fn catch_all_tab(&self) -> Option<String> {
         for f in &self.data.fences {
             for t in &f.tabs {
-                if t.catch_all {
+                if t.catch_all && !t.is_portal() {
                     return Some(t.id.clone());
                 }
             }
@@ -451,6 +484,9 @@ impl Config {
     }
 
     pub fn set_catch_all(&mut self, tid: &str) {
+        if self.find_tab(tid).map(|(fi, ti)| self.data.fences[fi].tabs[ti].is_portal()).unwrap_or(true) {
+            return;
+        }
         for f in &mut self.data.fences {
             for t in &mut f.tabs {
                 t.catch_all = t.id == tid;
